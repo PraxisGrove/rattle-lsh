@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-lsh`: Production-Grade Pure-Rattle MinHash, Banded LSH & SimHash Near-Duplicate Engine.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Character & word $k$-shingling with FNV-1a 64-bit hashing
+//! - Exact Jaccard similarity & $K$-hash universal MinHash signatures (`MinHashConfig`, `MinHashSignature`)
+//! - Banded Locality-Sensitive Hashing (`LshIndex`) with $(b, r)$ bands ($K = b \cdot r$) for sub-linear
+//!   near-duplicate candidate retrieval (prompt deduplication, model output clustering & plagiarism defense)
+//! - 64-bit `SimHash` weighted fingerprint + Hamming-distance near-duplicate check.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::string::String;
+use std::vec::Vec;
+
+const PRIME_61: u64 = (1u64 << 61) - 1; // Mersenne prime 2^61 - 1
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// Produces unique 64-bit hashed word $k$-shingles from ASCII/UTF-8 text (case-folded).
+pub fn word_shingles(text: &str, k: usize) -> BTreeSet<u64> {
+    let k = k.max(1);
+    let tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut set = BTreeSet::new();
+    if tokens.is_empty() {
+        return set;
+    }
+    if tokens.len() < k {
+        set.insert(fnv1a_64(tokens.join(" ").as_bytes()));
+        return set;
+    }
+    for win in tokens.windows(k) {
+        let joined = win.join("\x1f");
+        set.insert(fnv1a_64(joined.as_bytes()));
+    }
+    set
+}
+
+/// Produces unique 64-bit hashed character $k$-shingles.
+pub fn char_shingles(text: &str, k: usize) -> BTreeSet<u64> {
+    let k = k.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut set = BTreeSet::new();
+    if chars.is_empty() {
+        return set;
+    }
+    if chars.len() < k {
+        set.insert(fnv1a_64(text.as_bytes()));
+        return set;
+    }
+    let mut buf = String::new();
+    for win in chars.windows(k) {
+        buf.clear();
+        for &c in win {
+            buf.push(c);
+        }
+        set.insert(fnv1a_64(buf.as_bytes()));
+    }
+    set
+}
+
+/// Exact Jaccard similarity $|A \cap B| / |A \cup B|$ between two shingle sets.
+pub fn exact_jaccard(a: &BTreeSet<u64>, b: &BTreeSet<u64>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    (inter as f64) / (union as f64)
+}
+
+/// Deterministic universal hash family $(a_i x + b_i) \bmod (2^{61} - 1)$ for $K$-hash MinHash.
+#[derive(Clone, Debug)]
+pub struct MinHashConfig {
+    coeffs: Vec<(u64, u64)>,
+}
+
+impl MinHashConfig {
+    pub fn new(num_hashes: usize, seed: u64) -> Option<MinHashConfig> {
+        if num_hashes == 0 {
+            return None;
+        }
+        let mut rng = seed ^ 0x517cc1b727220a95;
+        let mut coeffs = Vec::with_capacity(num_hashes);
+        for _ in 0..num_hashes {
+            let a = (splitmix64(&mut rng) % (PRIME_61 - 1)) + 1;
+            let b = splitmix64(&mut rng) % PRIME_61;
+            coeffs.push((a, b));
+        }
+        Some(MinHashConfig { coeffs })
+    }
+
+    pub fn num_hashes(&self) -> usize {
+        self.coeffs.len()
+    }
+
+    /// Computes a $K$-element MinHash signature over a set of 64-bit hashed shingles.
+    pub fn signature(&self, shingles: &BTreeSet<u64>) -> MinHashSignature {
+        let mut mins = vec![u64::MAX; self.coeffs.len()];
+        for &raw in shingles {
+            let x = (raw % PRIME_61) as u128;
+            for (idx, &(a, b)) in self.coeffs.iter().enumerate() {
+                let h = (((a as u128) * x + (b as u128)) % (PRIME_61 as u128)) as u64;
+                if h < mins[idx] {
+                    mins[idx] = h;
+                }
+            }
+        }
+        MinHashSignature { values: mins }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinHashSignature {
+    pub values: Vec<u64>,
+}
+
+impl MinHashSignature {
+    /// Unbiased Jaccard estimator from two equal-length MinHash signatures.
+    pub fn estimate_jaccard(&self, other: &MinHashSignature) -> Option<f64> {
+        if self.values.len() != other.values.len() || self.values.is_empty() {
+            return None;
+        }
+        let matches = self
+            .values
+            .iter()
+            .zip(other.values.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        Some((matches as f64) / (self.values.len() as f64))
+    }
+}
+
+/// Banded MinHash Locality-Sensitive Hash Index (`bands * rows_per_band == num_hashes`).
+/// Approximate retrieval threshold is $s \approx (1 / b)^{1/r}$.
+#[derive(Clone, Debug)]
+pub struct LshIndex {
+    bands: usize,
+    rows: usize,
+    buckets: Vec<BTreeMap<u64, Vec<u64>>>, // band -> bucket_hash -> doc_ids
+    signatures: BTreeMap<u64, MinHashSignature>,
+}
+
+impl LshIndex {
+    pub fn new(bands: usize, rows_per_band: usize) -> Option<LshIndex> {
+        if bands == 0 || rows_per_band == 0 {
+            return None;
+        }
+        Some(LshIndex {
+            bands,
+            rows: rows_per_band,
+            buckets: vec![BTreeMap::new(); bands],
+            signatures: BTreeMap::new(),
+        })
+    }
+
+    pub fn expected_len(&self) -> usize {
+        self.bands * self.rows
+    }
+
+    fn band_hash(slice: &[u64]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &v in slice {
+            for &b in &v.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Inserts document `doc_id` with its MinHash signature into all `b` LSH band tables.
+    pub fn insert(&mut self, doc_id: u64, sig: MinHashSignature) -> bool {
+        if sig.values.len() != self.expected_len() {
+            return false;
+        }
+        for band in 0..self.bands {
+            let start = band * self.rows;
+            let key = LshIndex::band_hash(&sig.values[start..start + self.rows]);
+            let entry = self.buckets[band].entry(key).or_default();
+            if !entry.contains(&doc_id) {
+                entry.push(doc_id);
+            }
+        }
+        self.signatures.insert(doc_id, sig);
+        true
+    }
+
+    /// Queries candidate documents colliding in at least one band, filtered by `min_est_jaccard`,
+    /// sorted by descending estimated Jaccard similarity.
+    pub fn query(&self, sig: &MinHashSignature, min_est_jaccard: f64) -> Vec<(u64, f64)> {
+        if sig.values.len() != self.expected_len() {
+            return Vec::new();
+        }
+        let mut candidates = BTreeSet::new();
+        for band in 0..self.bands {
+            let start = band * self.rows;
+            let key = LshIndex::band_hash(&sig.values[start..start + self.rows]);
+            if let Some(ids) = self.buckets[band].get(&key) {
+                for &id in ids {
+                    candidates.insert(id);
+                }
+            }
+        }
+        let mut ranked = Vec::new();
+        for id in candidates {
+            if let Some(stored) = self.signatures.get(&id) {
+                if let Some(sim) = sig.estimate_jaccard(stored) {
+                    if sim >= min_est_jaccard {
+                        ranked.push((id, sim));
+                    }
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
+    }
+}
+
+/// Computes a 64-bit Charikar `SimHash` over weighted tokens.
+pub fn simhash_64(text: &str) -> u64 {
+    let mut acc = [0i64; 64];
+    for tok in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        let h = fnv1a_64(tok.to_ascii_lowercase().as_bytes());
+        for bit in 0..64 {
+            if ((h >> bit) & 1) == 1 {
+                acc[bit] += 1;
+            } else {
+                acc[bit] -= 1;
+            }
+        }
+    }
+    let mut fp = 0u64;
+    for bit in 0..64 {
+        if acc[bit] > 0 {
+            fp |= 1u64 << bit;
+        }
+    }
+    fp
+}
+
+pub fn hamming_distance_64(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minhash_accurately_estimates_exact_jaccard_similarity() {
+        let cfg = MinHashConfig::new(128, 0x1234_5678).unwrap();
+        let s1 = word_shingles("pure rattle order book exchange matches ai model invocations cleanly", 2);
+        let s2 = word_shingles("pure rattle order book exchange matches ai model invocations swiftly", 2);
+        let s3 = word_shingles("quantum mechanics differential geometry Riemannian manifolds topology", 2);
+
+        let exact_12 = exact_jaccard(&s1, &s2);
+        let est_12 = cfg.signature(&s1).estimate_jaccard(&cfg.signature(&s2)).unwrap();
+        assert!((exact_12 - est_12).abs() < 0.12, "exact={} est={}", exact_12, est_12);
+
+        let est_13 = cfg.signature(&s1).estimate_jaccard(&cfg.signature(&s3)).unwrap();
+        assert!(est_13 < 0.05);
+    }
+
+    #[test]
+    fn banded_lsh_retrieves_near_duplicate_prompts_and_ignores_unrelated() {
+        // 16 bands x 4 rows = 64 hashes -> threshold ≈ (1/16)^(1/4) = 0.50
+        let cfg = MinHashConfig::new(64, 99).unwrap();
+        let mut idx = LshIndex::new(16, 4).unwrap();
+
+        let docs = [
+            (1u64, "summarize quarterly revenue growth risk factors and cloud gpu spending"),
+            (2u64, "summarize quarterly revenue growth risk factors and cloud gpu expenses"),
+            (3u64, "bake sourdough bread recipe flour water salt yeast fermentation time"),
+        ];
+        for (id, txt) in docs {
+            let sig = cfg.signature(&word_shingles(txt, 2));
+            assert!(idx.insert(id, sig));
+        }
+
+        let q = cfg.signature(&word_shingles(
+            "summarize quarterly revenue growth risk factors and cloud gpu budget",
+            2,
+        ));
+        let hits = idx.query(&q, 0.5);
+        assert!(hits.iter().any(|&(id, _)| id == 1));
+        assert!(hits.iter().any(|&(id, _)| id == 2));
+        assert!(!hits.iter().any(|&(id, _)| id == 3));
+    }
+
+    #[test]
+    fn char_shingles_handle_short_and_unicode_inputs() {
+        let a = char_shingles("hello", 3);
+        let b = char_shingles("hello!", 3);
+        assert!(exact_jaccard(&a, &b) > 0.6);
+        assert_eq!(char_shingles("", 3).len(), 0);
+        assert_eq!(char_shingles("hi", 5).len(), 1);
+    }
+
+    #[test]
+    fn simhash_hamming_distance_separates_near_dups_from_distinct_texts() {
+        let h1 = simhash_64("the quick brown fox jumps over the lazy dog near the river bank");
+        let h2 = simhash_64("the quick brown fox leaps over the lazy dog near the river bank");
+        let h3 = simhash_64("cryptographic elliptic curve digital signature verification protocol");
+        assert!(hamming_distance_64(h1, h2) < 12);
+        assert!(hamming_distance_64(h1, h3) > 16);
+    }
+
+    #[test]
+    fn dimension_and_zero_parameter_guards() {
+        assert!(MinHashConfig::new(0, 1).is_none());
+        assert!(LshIndex::new(0, 4).is_none());
+        let mut idx = LshIndex::new(4, 4).unwrap();
+        let bad_sig = MinHashSignature { values: vec![1, 2, 3] };
+        assert!(!idx.insert(1, bad_sig.clone()));
+        assert!(idx.query(&bad_sig, 0.1).is_empty());
+    }
+}
